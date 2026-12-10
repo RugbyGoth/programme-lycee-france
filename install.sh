@@ -3,9 +3,11 @@
 # de 1ère générale. Idempotent : relançable sans casser l'existant.
 #
 # Usage :
-#   ./install.sh              installe tout
-#   ./install.sh --skill-only installe seulement le skill
-#   ./install.sh --dry-run    montre ce qui serait fait
+#   ./install.sh                installe tout
+#   ./install.sh --skill-only   installe seulement le skill
+#   ./install.sh --dry-run      montre ce qui serait fait
+#   ./install.sh --prune-skills ne garde que ce skill dans les profils matière
+#   ./install.sh --preset scientifique   preset 3 spés scientifiques + tronc commun
 set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,20 +15,33 @@ SKILL_SRC="$REPO_DIR/skill"
 SKILL_NAME="programmes-lycee-france"
 DRY=0
 SKILL_ONLY=0
+PRUNE=0
 PRESET="subjects.txt"
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --skill-only) SKILL_ONLY=1 ;;
+    --prune-skills) PRUNE=1 ;;
     --preset) shift; case "${1:-}" in scientifique) PRESET="subjects-scientifique.txt" ;; *) PRESET="$1" ;; esac ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "option inconnue : $1"; exit 2 ;;
   esac
   shift
 done
 
+# preset : nom de fichier du dépôt, ou chemin absolu
+case "$PRESET" in
+  /*|[A-Za-z]:*) PRESET_FILE="$PRESET" ;;
+  *) PRESET_FILE="$REPO_DIR/$PRESET" ;;
+esac
+
 say() { printf '%s\n' "$*"; }
 run() { if [ "$DRY" = 1 ]; then say "  [dry-run] $*"; else "$@"; fi; }
+
+if [ ! -r "$PRESET_FILE" ]; then
+  say "✗ preset introuvable : $PRESET_FILE"
+  exit 2
+fi
 
 # ---------------------------------------------------------------- 1. le CLI
 if ! command -v hermes >/dev/null 2>&1; then
@@ -43,7 +58,8 @@ fi
 say "✓ hermes : $(command -v hermes)"
 
 # ------------------------------------------------------- 2. répertoire données
-DATA="${HERMES_DATA_DIR:-}"
+# HERMES_HOME est la variable réelle du CLI ; HERMES_DATA_DIR reste acceptée comme override du script.
+DATA="${HERMES_HOME:-${HERMES_DATA_DIR:-}}"
 [ -n "$DATA" ] || DATA="$(hermes profile show default 2>/dev/null | sed -n 's/^Path:[[:space:]]*//p' | head -1)"
 if [ -z "${DATA:-}" ] || [ ! -d "$DATA" ]; then
   for c in "${HERMES_HOME:-}" "$HOME/.hermes" "$HOME/.config/hermes" /opt/data; do
@@ -81,13 +97,74 @@ fi
 # ----------------------------------------------------------- 4. les profils
 say ""
 say "— Profils par matière"
-CREATED=0; SKIPPED=0; FAILED=0
+
+# Met à jour la copie du skill dans un profil, sans toucher à son SOUL ni à sa mémoire.
+refresh_profile_skill() { # $1 = dossier du profil
+  local psk="$1/skills/$SKILL_NAME"
+  if [ "$DRY" = 1 ]; then say "  [dry-run] rafraîchir le skill dans $(basename "$1")"; return; fi
+  mkdir -p "$1/skills"
+  rm -rf "$psk"
+  cp -R "$SKILL_SRC" "$psk"
+  chmod +x "$psk/scripts/fetch_programmes.sh" 2>/dev/null || true
+}
+
+# Ne garde que le skill du kit dans un profil (opt-in : --prune-skills).
+prune_profile_skills() { # $1 = dossier du profil
+  local psk="$1/skills/$SKILL_NAME"
+  if [ "$DRY" = 1 ]; then say "  [dry-run] retirer les autres skills de $(basename "$1")"; return; fi
+  # supprime chaque skill sauf le nôtre et les essentiels (hermes-agent), puis les dossiers vides
+  find "$1/skills" -name SKILL.md -type f 2>/dev/null | while IFS= read -r md; do
+    d=$(dirname "$md")
+    case "$d" in
+      "$psk"|*/hermes-agent|*/.archive/*) continue ;;
+    esac
+    rm -rf "$d"
+  done
+  find "$1/skills" -depth -type d -empty -delete 2>/dev/null || true
+  # catégories vidées : il ne reste que leur DESCRIPTION.md
+  find "$1/skills" -mindepth 1 -maxdepth 2 -type d 2>/dev/null | while IFS= read -r d; do
+    [ -z "$(find "$d" -mindepth 1 -maxdepth 1 ! -name DESCRIPTION.md -print -quit 2>/dev/null)" ] && rm -rf "$d"
+  done
+  # opt-out documenté : sans ce marqueur (à la racine du profil), `hermes update`
+  # re-sème les skills livrés avec Hermes à chaque mise à jour.
+  printf 'Profil matière : seul le skill %s est installé volontairement.\n' "$SKILL_NAME" \
+    > "$1/.no-bundled-skills"
+  # `pdf` est déclaré en related_skills du kit : le garder (le remettre si absent)
+  if [ ! -d "$1/skills/pdf" ]; then
+    pdf_dir=$(dirname "$(find "$SKILLS_DIR" -name SKILL.md -path '*/pdf/*' -print -quit 2>/dev/null)")
+    [ -f "$pdf_dir/SKILL.md" ] && cp -R "$pdf_dir" "$1/skills/pdf"
+  fi
+}
+
+# Création bornée en durée, portable : `timeout` n'existe pas sur macOS sans coreutils.
+create_profile_bounded() { # $1 = slug, $2 = description ; retourne le code du CLI
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 180 hermes profile create "$1" --clone --no-alias --description "$2" >/dev/null 2>&1
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout 180 hermes profile create "$1" --clone --no-alias --description "$2" >/dev/null 2>&1
+  else
+    hermes profile create "$1" --clone --no-alias --description "$2" >/dev/null 2>&1 &
+    local pid=$! waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+      if [ "$waited" -ge 180 ]; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124; fi
+      sleep 2; waited=$((waited+2))
+    done
+    wait "$pid"
+  fi
+}
+
+CREATED=0; SKIPPED=0; REFRESHED=0; FAILED=0
 while IFS=$'\t' read -r slug label fiche desc; do
+  # clone Windows avec core.autocrlf=true : neutraliser un \r résiduel
+  slug="${slug%$'\r'}"; label="${label%$'\r'}"; fiche="${fiche%$'\r'}"; desc="${desc%$'\r'}"
   case "$slug" in ''|\#*) continue ;; esac
 
   if [ -d "$PROFILES_DIR/$slug" ]; then
-    say "  = $slug (déjà présent, laissé tel quel)"
-    SKIPPED=$((SKIPPED+1))
+    # profil existant : SOUL et mémoire intacts, mais le skill est remis à jour
+    refresh_profile_skill "$PROFILES_DIR/$slug"
+    [ "$PRUNE" = 1 ] && prune_profile_skills "$PROFILES_DIR/$slug"
+    say "  = $slug (déjà présent — skill rafraîchi, SOUL et mémoire intacts)"
+    SKIPPED=$((SKIPPED+1)); REFRESHED=$((REFRESHED+1))
     continue
   fi
 
@@ -98,10 +175,13 @@ while IFS=$'\t' read -r slug label fiche desc; do
   fi
 
   # --clone : reprend config.yaml, .env (clés API) et skills du profil actif.
-  if timeout 180 hermes profile create "$slug" --clone --no-alias \
-       --description "$desc" >/dev/null 2>&1 || [ -d "$PROFILES_DIR/$slug" ]; then
+  if create_profile_bounded "$slug" "$desc" || [ -d "$PROFILES_DIR/$slug" ]; then
     P="$PROFILES_DIR/$slug"
     mkdir -p "$P/skills" "$P/memories" "$P/home/references"
+
+    # le profil élève ne reçoit QUE ce skill : --clone copie tous les skills
+    # du profil source (perso), on les retire — sans toucher au skill du kit.
+    prune_profile_skills "$P"
 
     # le skill doit être présent dans le profil (clone l'a copié si déjà installé)
     if [ ! -d "$P/skills/$SKILL_NAME" ]; then
@@ -145,10 +225,14 @@ while IFS=$'\t' read -r slug label fiche desc; do
 EOSOUL
     } >> "$P/SOUL.md"
 
-    # amorce mémoire
+    # amorce mémoire (le tuteur général n'a pas de fiche matière)
     if [ ! -s "$P/memories/MEMORY.md" ]; then
-      printf 'NIVEAU : 1ère générale, année scolaire 2026-2027.\n§\nMATIÈRE : %s — fiche references/matieres/%s du skill %s.\n' \
-        "$label" "$fiche" "$SKILL_NAME" > "$P/memories/MEMORY.md"
+      if [ "$fiche" = "—" ]; then
+        printf 'NIVEAU : 1ère générale, année scolaire 2026-2027.\n§\nRÔLE : tuteur général — méthode de travail et orientation ; renvoie au profil matière pour le contenu.\n' > "$P/memories/MEMORY.md"
+      else
+        printf 'NIVEAU : 1ère générale, année scolaire 2026-2027.\n§\nMATIÈRE : %s — fiche references/matieres/%s du skill %s.\n' \
+          "$label" "$fiche" "$SKILL_NAME" > "$P/memories/MEMORY.md"
+      fi
     fi
 
     say "  + $slug — $label"
@@ -157,13 +241,13 @@ EOSOUL
     say "  ✗ $slug — échec de création (voir : hermes profile list)"
     FAILED=$((FAILED+1))
   fi
-done < "$REPO_DIR/$PRESET"
+done < "$PRESET_FILE"
 
 # ------------------------------------------------------------ 5. récapitulatif
 say ""
 say "———————————————————————————————"
 say "skill     : $SKILLS_DIR/$SKILL_NAME"
-say "profils   : $CREATED créé(s), $SKIPPED déjà présent(s), $FAILED échec(s)"
+say "profils   : $CREATED créé(s), $SKIPPED déjà présent(s) dont $REFRESHED skill(s) rafraîchi(s), $FAILED échec(s)"
 say ""
 if [ "$DRY" = 0 ]; then
   say "Lancer un profil :"
@@ -171,6 +255,6 @@ if [ "$DRY" = 0 ]; then
   say "  hermes -p lycee-maths chat -q \"explique la dérivation avec un exemple\""
   say ""
   say "Vérifier : hermes profile list"
-  say "Mettre à jour plus tard : ./install.sh   (relit ce dépôt, ne touche pas aux profils existants)"
+  say "Mettre à jour plus tard : ./install.sh   (met à jour le skill partout, SOUL et mémoires intacts)"
 fi
 [ "$FAILED" = 0 ]

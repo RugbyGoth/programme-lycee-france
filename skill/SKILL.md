@@ -1,13 +1,13 @@
 ---
 name: programmes-lycee-france
-description: "Lycée français : programmes officiels, fiches, exercices."
-version: 1.0.0
+description: "Use when cours, exercices ou programmes du lycée français (1ère générale)."
+version: 1.0.1
 author: Jérôme Astier (TheFabgineer)
 license: MIT
 metadata:
   hermes:
     tags: [education, lycee, programmes, france, bac]
-    related_skills: [document-to-action-items, pdf]
+    related_skills: [pdf]
 ---
 
 # Programmes du lycée français (voie générale et technologique)

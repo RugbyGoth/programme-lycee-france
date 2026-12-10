@@ -69,11 +69,11 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Preset subjects-scientif
 
 Le script :
 - installe le skill dans le profil par défaut ;
-- crée un profil par matière (`lycee-maths`, `lycee-svt`…) en clonant ta config et ta clé API ;
+- crée un profil par matière (`lycee-maths`, `lycee-svt`…) en clonant ta config et ta clé API, mais **avec ce seul skill** : les skills personnels du profil cloné ne sont pas emportés ;
 - écrit le SOUL de chaque profil (rôle, périmètre, méthode pédagogique) ;
 - amorce la mémoire de chaque profil.
 
-Il est **idempotent** : relancé, il met à jour le skill et laisse les profils existants tranquilles. Options : `--dry-run` (montre sans agir), `--skill-only` (juste le skill).
+Il est **idempotent** : relancé, il **met à jour le skill dans tous les profils** (y compris ceux déjà créés) sans toucher à leur SOUL ni à leur mémoire. Options : `--dry-run` (montre sans agir), `--skill-only` (juste le skill), `--prune-skills` (retire des profils matière les autres skills hérités du profil cloné — à faire une fois après une installation antérieure à la 1.0.1).
 
 ### Voie B — à la main
 
@@ -119,7 +119,7 @@ Nécessite `curl` et, pour lire le texte, `poppler-utils`.
 git pull && ./install.sh
 ```
 
-Le script réinstalle le skill partout et **ne touche pas** aux profils déjà créés (ni à leur mémoire).
+Le script réinstalle le skill **partout, y compris dans les profils déjà créés**, et ne touche ni à leur SOUL ni à leur mémoire : les difficultés notées au fil de l'année sont conservées.
 
 ## Désinstallation
 

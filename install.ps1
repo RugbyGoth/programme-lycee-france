@@ -1,4 +1,4 @@
-# Installe le skill « programmes-lycee-france » et un profil Hermes par matière
+﻿# Installe le skill « programmes-lycee-france » et un profil Hermes par matière
 # de 1ère générale, sur Windows. Idempotent : relançable sans casser l'existant.
 #
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -31,7 +31,8 @@ if (-not $hermes) {
 Say "OK hermes : $($hermes.Source)"
 
 # ------------------------------------------------------- 2. répertoire données
-$data = $env:HERMES_DATA_DIR
+# HERMES_HOME est la variable réelle du CLI ; HERMES_DATA_DIR reste acceptée comme override du script.
+$data = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { $env:HERMES_DATA_DIR }
 if (-not $data) {
     $line = (& hermes profile show default 2>$null | Select-String -Pattern '^Path:\s*(.+)$' | Select-Object -First 1)
     if ($line) { $data = $line.Matches[0].Groups[1].Value.Trim() }
@@ -67,17 +68,31 @@ if ($SkillOnly) { Say ""; Say "Fait (skill seul)."; exit 0 }
 # ----------------------------------------------------------- 4. les profils
 Say ""
 Say "-- Profils par matiere"
-$created = 0; $skipped = 0; $failed = 0
-$rows = Get-Content (Join-Path $RepoDir $Preset) -Encoding UTF8 |
+$created = 0; $skipped = 0; $refreshed = 0; $failed = 0
+$PresetPath = if ([System.IO.Path]::IsPathRooted($Preset)) { $Preset } else { Join-Path $RepoDir $Preset }
+if (-not (Test-Path $PresetPath)) { Say "X preset introuvable : $PresetPath"; exit 2 }
+$rows = Get-Content $PresetPath -Encoding UTF8 |
         Where-Object { $_ -and -not $_.StartsWith('#') }
 
 foreach ($row in $rows) {
-    $f = $row -split "`t"
+    $f = $row.TrimEnd("`r") -split "`t"
     if ($f.Count -lt 4) { continue }
     $slug = $f[0]; $label = $f[1]; $fiche = $f[2]; $desc = $f[3]
     $p = Join-Path $ProfilesDir $slug
 
-    if (Test-Path $p) { Say "   = $slug (deja present, laisse tel quel)"; $skipped++; continue }
+    if (Test-Path $p) {
+        # profil existant : SOUL et memoire intacts, mais le skill est remis a jour
+        if ($DryRun) {
+            Say "   [dry-run] rafraichir le skill dans $slug"
+        } else {
+            $psk0 = Join-Path $p "skills\$SkillName"
+            New-Item -ItemType Directory -Force -Path (Join-Path $p 'skills') | Out-Null
+            if (Test-Path $psk0) { Remove-Item -Recurse -Force $psk0 }
+            Copy-Item -Recurse -Force $SkillSrc $psk0
+        }
+        Say "   = $slug (deja present - skill rafraichi, SOUL et memoire intacts)"
+        $skipped++; $refreshed++; continue
+    }
     if ($DryRun) { Say "   [dry-run] creer $slug - $label"; $created++; continue }
 
     & hermes profile create $slug --clone --no-alias --description $desc 2>&1 | Out-Null
@@ -85,6 +100,39 @@ foreach ($row in $rows) {
 
     New-Item -ItemType Directory -Force -Path (Join-Path $p 'skills'),
         (Join-Path $p 'memories'), (Join-Path $p 'home\references') | Out-Null
+
+    # le profil eleve ne recoit QUE ce skill : --clone copie tous les skills du
+    # profil source (perso), on les retire - sans toucher au skill du kit ni a hermes-agent.
+    $keep = @($SkillName, 'hermes-agent')
+    Get-ChildItem (Join-Path $p 'skills') -Recurse -Filter 'SKILL.md' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Directory.Name -notin $keep -and $_.FullName -notmatch '\\\.archive\\' } |
+        ForEach-Object { Remove-Item -Recurse -Force $_.Directory.FullName }
+    Get-ChildItem (Join-Path $p 'skills') -Directory -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object { $_.FullName.Length } -Descending |
+        Where-Object { -not (Get-ChildItem $_.FullName -Force) } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    # deux passes : supprimer une categorie vide peut vider son parent
+    Get-ChildItem (Join-Path $p 'skills') -Directory -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object { $_.FullName.Length } -Descending |
+        Where-Object { -not (Get-ChildItem $_.FullName -Force) } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    # categorie videe : il ne reste que son DESCRIPTION.md
+    Get-ChildItem (Join-Path $p 'skills') -Directory -ErrorAction SilentlyContinue |
+        Where-Object {
+            $items = @(Get-ChildItem $_.FullName -Force -ErrorAction SilentlyContinue)
+            ($items.Count -eq 0) -or ($items.Count -eq 1 -and $items[0].Name -eq 'DESCRIPTION.md')
+        } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    # opt-out documente : sans ce marqueur (a la racine du profil), `hermes update`
+    # re-seme les skills livres avec Hermes a chaque mise a jour.
+    [System.IO.File]::WriteAllText((Join-Path $p '.no-bundled-skills'),
+        "Profil matiere : seul le skill $SkillName est installe volontairement.`n", $Utf8)
+    # `pdf` est declare en related_skills du kit : le garder (le remettre si absent)
+    if (-not (Test-Path (Join-Path $p 'skills\pdf'))) {
+        $pdfMd = Get-ChildItem $SkillsDir -Recurse -Filter 'SKILL.md' -File -ErrorAction SilentlyContinue |
+                 Where-Object { $_.Directory.Name -eq 'pdf' } | Select-Object -First 1
+        if ($pdfMd) { Copy-Item -Recurse -Force $pdfMd.Directory.FullName (Join-Path $p 'skills\pdf') }
+    }
 
     $psk = Join-Path $p "skills\$SkillName"
     if (-not (Test-Path $psk)) { Copy-Item -Recurse -Force $SkillSrc $psk }
@@ -132,7 +180,12 @@ Tu es le professeur attitré de **$label** pour un élève de Première généra
 
     $mem = Join-Path $p 'memories\MEMORY.md'
     if (-not (Test-Path $mem) -or (Get-Item $mem).Length -eq 0) {
-        $txt = "NIVEAU : 1ère générale, année scolaire 2026-2027.`n§`nMATIÈRE : $label — fiche references/matieres/$fiche du skill $SkillName.`n"
+        # le tuteur general n'a pas de fiche matiere
+        if ($fiche -eq '—') {
+            $txt = "NIVEAU : 1ère générale, année scolaire 2026-2027.`n§`nRÔLE : tuteur général — méthode de travail et orientation ; renvoie au profil matière pour le contenu.`n"
+        } else {
+            $txt = "NIVEAU : 1ère générale, année scolaire 2026-2027.`n§`nMATIÈRE : $label — fiche references/matieres/$fiche du skill $SkillName.`n"
+        }
         [System.IO.File]::WriteAllText($mem, $txt, $Utf8)
     }
 
@@ -144,7 +197,7 @@ Tu es le professeur attitré de **$label** pour un élève de Première généra
 Say ""
 Say "-----------------------------------------------"
 Say "skill   : $target"
-Say "profils : $created cree(s), $skipped deja present(s), $failed echec(s)"
+Say "profils : $created cree(s), $skipped deja present(s) dont $refreshed skill(s) rafraichi(s), $failed echec(s)"
 Say ""
 if (-not $DryRun) {
     Say "Lancer un profil :"
